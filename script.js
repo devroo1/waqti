@@ -3696,7 +3696,7 @@ function pomoTick() {
   }
   if (changed) {
     pomoSave();
-    try { playIntervalSound(); } catch (e) {}
+    //try { playIntervalSound(); } catch (e) {}
   }
   pomoRender();
 }
