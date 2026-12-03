@@ -24,7 +24,6 @@
       <button class="icon-btn" id="themeToggle">🌙 <kbd>T</kbd></button>
       <button class="icon-btn" id="exportBtn">📤 <kbd>E</kbd></button>
       <button class="icon-btn" id="helpBtn">⌨️ <kbd>H</kbd></button>
-      <button class="icon-btn" id="notifBtn" type="button" title="تفعيل إشعارات انتهاء الإنتيرفال" aria-label="الإشعارات">🔔</button>
       <button class="icon-btn" id="guiltSettingsBtn" type="button" title="تخصيص ضربة الضمير" aria-label="تخصيص ضربة الضمير">🎭</button>
     </div>
   </header>
@@ -150,6 +149,25 @@
         <button class="ctrl-btn main" id="startBtn">▶ ابدأ <kbd>Space</kbd></button>
         <button class="ctrl-btn quick" id="quickAddBtn">+ سريع <kbd>Q</kbd></button>
       </div>
+    </div>
+
+    <!-- ====== Pomodoro (مرتبط بالإنتيرفال) ====== -->
+    <div class="pomo-card" id="pomoCard" data-phase="idle">
+      <div class="pomo-head">
+        <span class="pomo-pill"><i class="pomo-dot"></i><span id="pomoPhase">جاهز</span></span>
+        <span class="pomo-done">✅ <b id="pomoDone">0</b> جلسة مكتملة</span>
+      </div>
+      <div class="pomo-time" id="pomoTime">25:00</div>
+      <div class="pomo-dots" id="pomoDots"></div>
+      <details class="pomo-settings-wrap">
+        <summary>⚙ إعدادات Pomodoro</summary>
+        <div class="pomo-settings">
+          <label>دراسة (د) <input type="number" id="pomoSetFocus" min="1" max="180" inputmode="numeric"></label>
+          <label>استراحة قصيرة (د) <input type="number" id="pomoSetShort" min="1" max="60" inputmode="numeric"></label>
+          <label>استراحة طويلة (د) <input type="number" id="pomoSetLong" min="1" max="120" inputmode="numeric"></label>
+          <label>جلسات قبل الطويلة <input type="number" id="pomoSetEvery" min="1" max="12" inputmode="numeric"></label>
+        </div>
+      </details>
     </div>
 
     <div class="goal-section">
