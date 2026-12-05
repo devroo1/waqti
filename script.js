@@ -33,6 +33,8 @@ const state = {
   activePopup:   null,
   _wasRunning:   false,
   intervalMinutes: 10,      // المدة المختارة من المستخدم
+  startedAt:     0,         // لحظة بداية الجلسة (Date.now) — مصدر الحقيقة الوحيد للوقت
+  firedIdx:      0,         // عدد الإنتيرفالات التي انتهت وعولجت (صوت/بوب آب)
 };
 
 let timerTick = null;
@@ -175,33 +177,112 @@ function getSprintDayData(dateKey) {
 let popupQueue = [];    // عدد البوب آبات المنتظرة
 let popupOpen  = false; // هل البوب آب مفتوح الآن؟
 
-/** بدء التايمر — يُستدعى مرة واحدة فقط ثم لا يقف أبداً */
-function startTimer() {
-  if (state.running) return;
-  state.running = true;
+/* ---------- جلسة مشتركة بين النوافذ ----------
+ * السجل المشترك في localStorage = لحظة البداية + المدة. كل نافذة تحسب الوقت منه بنفسها.
+ * النافذة التي بدأت الجلسة هي «المسؤولة» (صوت + بوب آب + تسجيل)، والباقي يعرض فقط.
+ * المسؤولية تُحفظ بقفل Web Locks: لو أُغلقت المسؤولة تنتقل تلقائياً لنافذة أخرى. */
+const SESS_KEY  = 'waqti_session';
+const SESS_LOCK = 'waqti_session_owner';
+const hasLocks  = !!(navigator.locks && navigator.locks.request);
+let sessOwner   = !hasLocks;   // بدون Web Locks: كل نافذة مستقلة (السلوك القديم)
+
+function sessLoad() {
+  try {
+    const o = JSON.parse(localStorage.getItem(SESS_KEY) || 'null');
+    return (o && isFinite(o.startedAt) && o.totalSeconds > 0) ? o : null;
+  } catch (e) { return null; }
+}
+
+/** اطلب المسؤولية: تُمنح فوراً إن لم يكن هناك مسؤول، وإلا تنتظر حتى يُغلق المسؤول */
+function sessJoin() {
+  if (!hasLocks) return;
+  navigator.locks.request(SESS_LOCK, () => {
+    sessOwner = true;
+    timerSync();
+    return new Promise(() => {});   // نحتفظ بالقفل حتى تُغلق هذه النافذة
+  });
+}
+
+/** انضمام لجلسة بدأت في نافذة أخرى — بنفس لحظة البداية، دون مؤقت مستقل */
+function sessAdopt() {
+  const sh = sessLoad();
+  if (!sh || state.running) return;
+  state.totalSeconds    = sh.totalSeconds;
+  state.intervalMinutes = sh.intervalMinutes || Math.round(sh.totalSeconds / 60);
+  state.startedAt       = sh.startedAt;
+  state.firedIdx        = Math.floor(Math.max(0, Date.now() - sh.startedAt) / 1000 / sh.totalSeconds);
+  state.running         = true;
   document.body.classList.add('running');
+  updateDurDisplay();
   updateStartBtn();
-  try { pomoOnStart(); } catch (e) { console.warn('Pomodoro:', e); }   // يبدأ مع الإنتيرفال في اللحظة نفسها
+  try { pomoSync(); pomoRender(); } catch (e) {}
+  timerSync();
+  clearInterval(timerTick);
+  timerTick = setInterval(timerSync, 1000);
+  sessJoin();
+}
 
-  timerTick = setInterval(() => {
-    state.remaining--;
-    updateTimerDisplay();
-    updateRing();
+/** عند فتح الصفحة: هل توجد نافذة أخرى حيّة؟ (نعم → ننضم، لا → جلسة قديمة تُمسح كما كان) */
+async function sessBoot() {
+  try {
+    if (hasLocks) {
+      const q = await navigator.locks.query();
+      if ((q.held || []).some(l => l.name === SESS_LOCK) && sessLoad()) { sessAdopt(); return true; }
+    }
+    localStorage.removeItem(SESS_KEY);
+  } catch (e) {}
+  return false;
+}
 
-    if (state.remaining <= 0) {
-      // انتهى إنتيرفال — أضف للطابور واستمر فوراً
-      state.intervalNum++;
-      document.getElementById('intervalNum').textContent = state.intervalNum;
-      state.remaining = state.totalSeconds;
-      updateTimerDisplay();
-      updateRing();
+window.addEventListener('storage', e => {
+  if (e.key === SESS_KEY && e.newValue && !state.running) sessAdopt();
+});
 
-      popupQueue.push(Date.now());
+/**
+ * الوقت كله يُحسب من الفرق بين Date.now() و state.startedAt.
+ * setInterval يستدعي هذه الدالة لتحديث الشاشة فقط؛ لو تأخّر أو توقف فلا يضيع شيء
+ * لأن أي استدعاء لاحق يعيد الحساب الصحيح من الساعة الحقيقية.
+ */
+function timerSync() {
+  if (!state.running) return;
+  const total   = state.totalSeconds;
+  const elapsed = Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000));
+  const idx     = Math.floor(elapsed / total);
+  state.remaining = total - (elapsed % total);
+  if (state.intervalNum !== idx + 1) {
+    state.intervalNum = idx + 1;
+    document.getElementById('intervalNum').textContent = state.intervalNum;
+  }
+  updateTimerDisplay();
+  updateRing();
+
+  if (idx > state.firedIdx) {
+    const extra = idx - state.firedIdx;
+    state.firedIdx = idx;
+    if (sessOwner) {   // انتهى إنتيرفال (أو أكثر لو كانت النافذة نائمة) — صوت وبوب آب من النافذة المسؤولة فقط
+      for (let i = 0; i < extra; i++) popupQueue.push(Date.now());
       playIntervalSound();
       sendNotification();
       drainPopupQueue();
     }
-  }, 1000);
+  }
+}
+
+/** بدء التايمر — يُستدعى مرة واحدة فقط ثم لا يقف أبداً */
+function startTimer() {
+  if (state.running) return;
+  if (hasLocks && sessLoad()) { sessAdopt(); return; }   // نافذة أخرى بدأت الجلسة → انضم إليها
+  state.running   = true;
+  state.startedAt = Date.now();
+  state.firedIdx  = 0;
+  document.body.classList.add('running');
+  updateStartBtn();
+  try { pomoOnStart(); } catch (e) { console.warn('Pomodoro:', e); }   // يبدأ مع الإنتيرفال في اللحظة نفسها (state.startedAt)
+  if (hasLocks) {
+    try { localStorage.setItem(SESS_KEY, JSON.stringify({ startedAt: state.startedAt, totalSeconds: state.totalSeconds, intervalMinutes: state.intervalMinutes })); } catch (e) {}
+    sessJoin();
+  }
+  timerTick = setInterval(timerSync, 1000);
 }
 
 /**
@@ -257,39 +338,12 @@ function onIntervalEnd() { /* لم يعد يُستخدم مباشرة */ }
  * Page Visibility API — التايمر يستمر حتى خارج التبويب
  * نحسب الوقت المنقضي عند العودة بدلاً من الإيقاف
  */
-let _hiddenAt = null;
-
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    _hiddenAt = Date.now();
-  } else {
-    if (_hiddenAt !== null && state.running) {
-      const elapsed = Math.floor((Date.now() - _hiddenAt) / 1000);
-      _hiddenAt = null;
-
-      let remaining = state.remaining - elapsed;
-      let extra     = 0;
-
-      while (remaining <= 0) {
-        extra++;
-        remaining += state.totalSeconds;
-        state.intervalNum++;
-      }
-
-      state.remaining = remaining;
-      document.getElementById('intervalNum').textContent = state.intervalNum;
-      updateTimerDisplay();
-      updateRing();
-
-      if (extra > 0) {
-        for (let i = 0; i < extra; i++) popupQueue.push(Date.now());
-        playIntervalSound();
-        sendNotification();
-        drainPopupQueue();
-      }
-    }
-    _hiddenAt = null;
-  }
+['visibilitychange', 'focus', 'pageshow'].forEach(ev => {
+  (ev === 'visibilitychange' ? document : window).addEventListener(ev, () => {
+    if (ev === 'visibilitychange' && document.hidden) return;
+    timerSync();
+    try { pomoTick(); } catch (e) {}
+  });
 });
 
 // ==========================================
@@ -3606,7 +3660,7 @@ let pomoSettings = Object.assign({}, POMO_DEFAULTS);
 let pomo = pomoFresh();
 
 function pomoFresh() {
-  return { phase: 'idle', start: 0, base: 0, penalty: 0, tokens: [], done: 0, doneDay: '', cycle: 0 };
+  return { phase: 'idle', start: 0, base: 0, penalty: 0, tokens: [], done: 0, doneDay: '', cycle: 0, rev: 0 };
 }
 
 function pomoClamp(v, min, max, def) {
@@ -3638,7 +3692,20 @@ function pomoLoad() {
 }
 
 function pomoSave() {
+  pomo.rev = (pomo.rev || 0) + 1;   // رقم نسخة: النافذة الأقدم لا تكتب فوق حالة أحدث
   try { localStorage.setItem(POMO_STATE_KEY, JSON.stringify(pomo)); } catch (e) {}
+}
+
+/** تبنّي حالة أحدث كتبتها نافذة أخرى (إن وُجدت) */
+function pomoSync() {
+  try {
+    const p = JSON.parse(localStorage.getItem(POMO_STATE_KEY) || 'null');
+    if (p && typeof p === 'object' && (p.rev || 0) > (pomo.rev || 0)) {
+      pomo = Object.assign(pomoFresh(), p);
+      pomo.tokens  = Array.isArray(p.tokens) ? p.tokens.map(String) : [];
+      pomo.penalty = Math.max(0, Number(p.penalty) || 0);
+    }
+  } catch (e) {}
 }
 
 function pomoSaveSettings() {
@@ -3669,18 +3736,19 @@ function pomoBegin(phase, startMs) {
 function pomoOnStart() {
   pomoTick();
   if (pomo.phase !== 'idle') return;
-  pomoBegin('focus', Date.now());
+  pomoBegin('focus', state.startedAt || Date.now());
   pomoSave();
   pomoRender();
 }
 
 /** يتحقق من الوقت الحقيقي وينقل المراحل — آمن للاستدعاء في أي وقت ومرات كثيرة */
 function pomoTick() {
+  pomoSync();
   const now = Date.now();
   let changed = false, guard = 0;
   while (pomo.phase !== 'idle' && now >= pomoEnd() && guard++ < 500) {
     const end     = pomoEnd();
-    const overdue = (now - end) > 120000;   // الصفحة كانت مغلقة/نائمة: لا نحتسب الغياب جلسة دراسة
+    const overdue = (now - end) > 3600000;   // غياب طويل جداً (نوم الجهاز): لا نحتسبه جلسات دراسة. الخلفية العادية تلحق المراحل بدقة
     if (overdue) {
       pomoBegin('focus', now);
     } else if (pomo.phase === 'focus') {
@@ -3759,13 +3827,17 @@ function pomoInit() {
       pomoRender();
     });
   });
-  // ريفرش الصفحة = ريست: المؤقت الرئيسي نفسه يتوقف عند الريفرش، فيبدأ Pomodoro من جديد معه.
-  // نُبقي فقط عدّاد الجلسات المكتملة لليوم ودورة الاستراحة الطويلة، ونمسح الجلسة الجارية وعقوبتها.
-  pomo = Object.assign(pomoFresh(), { done: pomo.done, doneDay: pomo.doneDay, cycle: pomo.cycle });
-  pomoSave();
-  pomoTick();
-  setInterval(pomoTick, 1000);   // تحديث العرض فقط — الوقت الحقيقي من Date.now()
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) pomoTick(); });
+  // ريفرش الصفحة = ريست (كما كان) — لكن فقط إن لم تكن هناك نافذة أخرى تشغّل الجلسة؛ وإلا ننضم لها.
+  // عند الريست نُبقي عدّاد الجلسات المكتملة لليوم ودورة الاستراحة الطويلة، ونمسح الجلسة الجارية وعقوبتها.
+  sessBoot().then(joined => {
+    if (!joined) {
+      pomo = Object.assign(pomoFresh(), { done: pomo.done, doneDay: pomo.doneDay, cycle: pomo.cycle, rev: pomo.rev });
+      pomoSave();
+    }
+    pomoTick();
+    setInterval(pomoTick, 1000);   // تحديث العرض فقط — الوقت الحقيقي من Date.now()
+  });
+  window.addEventListener('storage', e => { if (e.key === POMO_STATE_KEY) { pomoSync(); pomoRender(); } });
 }
 
 document.addEventListener('DOMContentLoaded', pomoInit);
